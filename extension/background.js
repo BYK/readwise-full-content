@@ -94,6 +94,9 @@ const PROCESS_COOLDOWN = 24 * 60 * 60 * 1000; // 24 hours
 /** How far back to look for documents to enrich (ms) */
 const LOOKBACK_WINDOW = 24 * 60 * 60 * 1000; // 24 hours
 
+/** Manual re-check also retries explicit Reader placeholders from the past week. */
+const RECHECK_LOOKBACK_WINDOW = 7 * LOOKBACK_WINDOW;
+
 /**
  * Minimum HTML size (bytes) to consider an extraction successful.
  * Cloudflare challenge pages are typically small (~5-15KB).
@@ -121,6 +124,7 @@ let isAndroid = false;
  * racing the delete→create cycle, which creates exact duplicates.
  */
 let isPolling = false;
+let recheckPending = false;
 
 // ============================================================================
 // State — persisted to storage to survive event page unloads
@@ -167,11 +171,11 @@ async function getEnrichCount() {
 /**
  * Check recent Readwise documents and enrich any that look thin.
  */
-async function pollAndEnrich() {
+async function pollAndEnrich({ recheck = false } = {}) {
   // Prevent concurrent poll runs — alarm fires, "Re-check" button,
   // and polling toggle can all trigger this simultaneously
   if (isPolling) {
-    console.log("[readwise-full-content] Poll already in progress, skipping");
+    recheckPending ||= recheck;
     return;
   }
   isPolling = true;
@@ -183,11 +187,17 @@ async function pollAndEnrich() {
     const { pollingEnabled } = await browser.storage.local.get("pollingEnabled");
     if (pollingEnabled === false) return;
 
+    if (recheck) await browser.storage.local.remove("processedUrls");
+
     console.log("[readwise-full-content] Polling for thin documents...");
 
     // Fetch documents updated recently, including HTML content
     // so we can check for paywall markers
-    const lookbackDate = new Date(Date.now() - LOOKBACK_WINDOW).toISOString();
+    const now = Date.now();
+    const recentCutoff = now - LOOKBACK_WINDOW;
+    const lookbackDate = new Date(
+      now - (recheck ? RECHECK_LOOKBACK_WINDOW : LOOKBACK_WINDOW),
+    ).toISOString();
     const docs = await listDocuments(token, {
       updatedAfter: lookbackDate,
       maxPages: MAX_LIST_PAGES,
@@ -218,9 +228,6 @@ async function pollAndEnrich() {
       const enrichLocations = ["new", "later", "shortlist"];
       if (!enrichLocations.includes(doc.location)) continue;
 
-      // Skip if clearly complete (high word count, no markers needed)
-      if (doc.word_count >= HIGH_WORD_COUNT) continue;
-
       // Skip non-web content (PDFs, tweets, etc.)
       const validCategories = ["article", "rss"];
       if (!validCategories.includes(doc.category)) continue;
@@ -241,6 +248,12 @@ async function pollAndEnrich() {
       // Determine if this document needs enrichment
       const needsEnrichment = shouldEnrich(doc);
       if (!needsEnrichment) continue;
+      if (
+        Date.parse(doc.updated_at) < recentCutoff &&
+        needsEnrichment !== "reader-placeholder"
+      ) {
+        continue;
+      }
 
       console.log(
         `[readwise-full-content] Enriching: "${doc.title}" (${doc.word_count} words, reason: ${needsEnrichment}) — ${doc.source_url}`,
@@ -284,6 +297,10 @@ async function pollAndEnrich() {
     console.error("[readwise-full-content] Poll error:", err);
   } finally {
     isPolling = false;
+    if (recheckPending) {
+      recheckPending = false;
+      await pollAndEnrich({ recheck: true });
+    }
   }
 }
 
@@ -292,28 +309,40 @@ async function pollAndEnrich() {
  * Returns a reason string if yes, or false if no.
  *
  * Logic:
+ * - Explicit Reader placeholder: always enrich
  * - Very low word count (< LOW_WORD_COUNT): always enrich
  * - Low-to-medium word count (LOW–HIGH): check HTML for paywall markers
  * - High word count (>= HIGH_WORD_COUNT): skip (assumed complete)
  */
 function shouldEnrich(doc) {
+  const html = doc.html_content?.trim() || "";
+  if (
+    hasReaderPlaceholderTitle(doc.title) ||
+    /^(?:<p>\s*)?\[failed to fetch content\](?:\s*<\/p>)?$/i.test(html)
+  ) {
+    return "reader-placeholder";
+  }
+
+  if (doc.word_count >= HIGH_WORD_COUNT) return false;
+
   if (doc.word_count < LOW_WORD_COUNT) {
     return "low-word-count";
   }
 
   // For medium word count, check the HTML content for paywall markers
-  const html = doc.html_content || "";
   if (html && hasPaywallMarkers(html)) {
     return "paywall-detected";
   }
 
-  // If no HTML content available from Readwise, be conservative
-  // and enrich anything under the high threshold from known paywall sites
   if (!html && doc.word_count < HIGH_WORD_COUNT) {
     return "no-html-available";
   }
 
   return false;
+}
+
+function hasReaderPlaceholderTitle(title) {
+  return /^paywalled [\w.-]+\.[\w-]+ article$/i.test(title?.trim() || "");
 }
 
 /**
@@ -345,44 +374,31 @@ async function enrichDocument(token, doc) {
 
   const { html, finalUrl } = result;
 
-  // The fetch→tab fallback already filters challenge pages,
-  // but double-check in case the tab fallback also got a challenge
-  if (!isUsableHtml(html)) {
-    console.warn(
-      `[readwise-full-content] Unusable HTML (${html.length} bytes), skipping — ${doc.source_url}`,
-    );
-    return { enriched: false };
-  }
-
   // Use the final URL (after redirects) as the canonical URL.
   // This handles tracking redirects like click.e.economist.com → economist.com
   const canonicalUrl = finalUrl || doc.source_url;
 
-  // Check if the extracted HTML still contains paywall markers.
-  // This means the fetch didn't get past the paywall — replacing the
-  // document would just swap one paywall stub for another, and the
-  // resulting low word count would trigger re-enrichment on the next poll.
-  if (hasPaywallMarkers(html)) {
-    console.warn(
-      `[readwise-full-content] Extracted HTML contains paywall markers, skipping — ${doc.source_url}`,
-    );
-    return { enriched: false, canonicalUrl };
-  }
-
-  // Replace the thin document with the full-content version
-  await replaceDocument(token, doc.id, {
+  // Reader otherwise uses the placeholder's synthetic title and author as overrides.
+  const metadata = hasReaderPlaceholderTitle(doc.title)
+    ? {}
+    : { title: doc.title, author: doc.author };
+  const payload = {
     url: canonicalUrl,
     html,
     should_clean_html: true,
-    title: doc.title,
-    author: doc.author,
+    ...metadata,
     summary: doc.summary,
     published_date: doc.published_date,
     image_url: doc.image_url,
     location: doc.location,
     category: "article",
     saved_using: "readwise-full-content",
-  });
+    tags: Object.values(doc.tags || {}).map((tag) => tag.name).filter(Boolean),
+    ...(doc.notes ? { notes: doc.notes } : {}),
+  };
+  const replacement = await replaceDocument(token, doc.id, payload, doc.source_url);
+
+  if (replacement.alreadyExisted) return { enriched: false, canonicalUrl };
 
   console.log(
     `[readwise-full-content] ✓ Enriched: "${doc.title}"` +
@@ -397,7 +413,7 @@ async function enrichDocument(token, doc) {
  * Extract full page HTML from a URL.
  *
  * Strategy: try fetch() first (invisible, fast, carries cookies).
- * If the response looks like a Cloudflare challenge or is too small,
+ * If the response looks like a paywall, challenge, or incomplete page,
  * fall back to opening a real background tab (visible but handles JS).
  *
  * Returns { html, finalUrl } where finalUrl is the URL after redirects.
@@ -405,7 +421,7 @@ async function enrichDocument(token, doc) {
 async function extractPageHtml(url) {
   // First try: invisible fetch with cookies
   const fetchResult = await extractViaFetch(url);
-  if (fetchResult && isUsableHtml(fetchResult.html)) {
+  if (isUsableArticleHtml(fetchResult?.html)) {
     console.log(
       `[readwise-full-content] Fetched via invisible request: ${url}`,
     );
@@ -432,7 +448,8 @@ async function extractPageHtml(url) {
   console.log(
     `[readwise-full-content] Fetch insufficient, falling back to tab: ${url}`,
   );
-  return extractViaTab(url);
+  const tabResult = await extractViaTab(url);
+  return isUsableArticleHtml(tabResult?.html) ? tabResult : null;
 }
 
 /**
@@ -484,6 +501,32 @@ function isUsableHtml(html) {
   }
 
   return true;
+}
+
+/** Check apparent paywall markers against the article and rendered page. */
+function isUsableArticleHtml(html) {
+  if (!isUsableHtml(html)) return false;
+  if (!hasPaywallMarkers(html)) return true;
+
+  // A template stays inert while we inspect it. Ignore markers in scripts,
+  // hidden elements and site navigation, and require substantial article text.
+  const page = document.createElement("template");
+  page.innerHTML = html;
+  const content = page.content;
+  content.querySelectorAll(
+    "script, style, template, noscript, nav, header, footer, [hidden], [aria-hidden='true']",
+  ).forEach((element) => element.remove());
+  if (hasPaywallMarkers(page.innerHTML)) return false;
+
+  const article =
+    content.querySelector("[itemprop~='articleBody']") ||
+    content.querySelector("article, main");
+  if (!article) return false;
+
+  const body = Array.from(article.querySelectorAll("p"), (p) => p.textContent)
+    .join(" ")
+    .trim();
+  return body.split(/\s+/).length >= LOW_WORD_COUNT;
 }
 
 /**
@@ -661,10 +704,8 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // Clear processed cache and re-poll immediately
   if (message.type === "CLEAR_CACHE_AND_POLL") {
     (async () => {
-      await browser.storage.local.remove("processedUrls");
-      console.log("[readwise-full-content] Cleared processed URLs cache");
       await ensurePollerRunning();
-      pollAndEnrich();
+      pollAndEnrich({ recheck: true });
       sendResponse({ success: true });
     })();
     return true;

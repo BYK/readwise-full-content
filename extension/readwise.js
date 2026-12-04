@@ -51,13 +51,11 @@ async function listDocuments(token, opts = {}) {
   if (opts.withHtmlContent) params.set("withHtmlContent", "true");
   params.set("limit", String(opts.limit || 100));
 
-  let allResults = [];
-  let nextUrl = `${READWISE_BASE}/v3/list/?${params.toString()}`;
-  let pages = 0;
+  const allResults = [];
   const maxPages = opts.maxPages || 1;
 
-  while (nextUrl && pages < maxPages) {
-    const res = await fetch(nextUrl, {
+  for (let page = 0; page < maxPages; page++) {
+    const res = await fetch(`${READWISE_BASE}/v3/list/?${params.toString()}`, {
       headers: { Authorization: `Token ${token}` },
     });
 
@@ -71,9 +69,9 @@ async function listDocuments(token, opts = {}) {
     }
 
     const data = await res.json();
-    allResults = allResults.concat(data.results || []);
-    nextUrl = data.nextPageCursor || null;
-    pages++;
+    allResults.push(...(data.results || []));
+    if (!data.nextPageCursor) break;
+    params.set("pageCursor", data.nextPageCursor);
   }
 
   return allResults;
@@ -93,7 +91,9 @@ async function deleteDocument(token, documentId) {
     throw new Error(`RATE_LIMITED:${retryAfter}`);
   }
 
-  return res.status === 204 || res.status === 404;
+  if (res.status !== 204 && res.status !== 404) {
+    throw new Error(`Readwise delete failed: ${res.status}`);
+  }
 }
 
 /**
@@ -147,16 +147,27 @@ async function createDocument(token, doc) {
  *
  * Readwise has no content-update endpoint. URL is the dedup key —
  * POSTing the same URL returns the existing doc (200) without updating.
- * So we must delete first, then create with new HTML.
+ * When the URL changes, save under that URL first so a failed save or an
+ * existing canonical document doesn't cause us to delete the original.
  *
  * @param {string} token
  * @param {string} existingId - ID of the document to replace
  * @param {object} doc - Document creation payload (url, html, title, etc.)
+ * @param {string} [existingUrl] - Source URL of the original document
  */
-async function replaceDocument(token, existingId, doc) {
+async function replaceDocument(token, existingId, doc, existingUrl = doc.url) {
   console.log(
     `[readwise-full-content] Replacing document ${existingId} with url=${doc.url}`,
   );
+
+  if (doc.url !== existingUrl) {
+    const result = await createDocument(token, doc);
+    if (result.id !== existingId) {
+      if (!result.alreadyExisted) await deleteDocument(token, existingId);
+      return result;
+    }
+    // Reader normalized the new URL to the original document's URL.
+  }
 
   await deleteDocument(token, existingId);
 
@@ -165,14 +176,12 @@ async function replaceDocument(token, existingId, doc) {
 
   const result = await createDocument(token, doc);
 
-  // If the document already existed under this URL, it means the delete
-  // didn't clear the URL dedup, or another document has this URL.
-  // Try deleting that one too and creating again.
-  if (result.alreadyExisted) {
+  // Retry only if the original document is still occupying the URL.
+  if (result.alreadyExisted && result.id === existingId) {
     console.warn(
       `[readwise-full-content] URL still occupied (${result.id}), deleting and retrying...`,
     );
-    await deleteDocument(token, result.id);
+    await deleteDocument(token, existingId);
     await new Promise((r) => setTimeout(r, 2000));
     return createDocument(token, doc);
   }
