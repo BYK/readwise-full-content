@@ -367,23 +367,29 @@ async function enrichDocument(token, doc) {
     ? stripTracking(finalUrl)
     : doc.source_url;
 
-  // Reader otherwise uses the placeholder's synthetic title and author as overrides.
-  const metadata = hasReaderPlaceholderTitle(doc.title)
-    ? {}
-    : { title: doc.title, author: doc.author };
+  // Let Reader parse a placeholder's title and author from the captured HTML.
+  const placeholderTitle = hasReaderPlaceholderTitle(doc.title);
+  const metadata = {
+    title: placeholderTitle ? undefined : doc.title,
+    author: placeholderTitle ? undefined : doc.author,
+    summary: doc.summary,
+    published_date: doc.published_date,
+    image_url: doc.image_url,
+    notes: doc.notes,
+  };
+  // Reader can return empty optional fields that its save endpoint rejects.
+  const providedMetadata = Object.fromEntries(
+    Object.entries(metadata).filter(([, value]) => typeof value === "string" && value.trim()),
+  );
   const payload = {
     url: canonicalUrl,
     html,
     should_clean_html: true,
-    ...metadata,
-    summary: doc.summary,
-    published_date: doc.published_date,
-    image_url: doc.image_url,
+    ...providedMetadata,
     location: doc.location,
     category: "article",
     saved_using: "readwise-full-content",
     tags: Object.values(doc.tags || {}).map((tag) => tag.name).filter(Boolean),
-    ...(doc.notes ? { notes: doc.notes } : {}),
   };
   const replacement = await replaceDocument(token, doc.id, payload, doc.source_url);
 
