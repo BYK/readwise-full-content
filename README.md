@@ -12,7 +12,7 @@ This extension works in two ways:
 
 ### Desktop: Automatic Background Enrichment
 
-The extension polls your Readwise Reader library every 2 minutes, finds recently saved articles that have thin content (< 100 words), opens each one in a background tab (using your browser's logged-in sessions and cookies), grabs the full page HTML, and pushes it back to Readwise Reader.
+The extension checks the first 20 items in each Reader queue (Inbox, Later, and Shortlist) every 2 minutes. It looks for thin articles, paywall markers, and Reader placeholders, then uses your Firefox session to retrieve the full article and send it to Reader.
 
 ```
 Readwise Reader has a thin article (paywalled stub)
@@ -66,9 +66,9 @@ Then load `extension/manifest.json` via `about:debugging` → "Load Temporary Ad
 
 Every 2 minutes, the extension:
 
-1. Calls `GET /api/v3/list/` to fetch your 20 most recent Reader documents
-2. Filters for articles with `word_count < 100` (thin/paywalled stubs)
-3. Skips URLs it already processed in the last hour
+1. Calls `GET /api/v3/list/` for the first 20 items in each saved queue, regardless of age
+2. Checks article and RSS entries for thin content, paywall markers, or Reader placeholders
+3. Skips URLs it processed in the last 24 hours. The **Re-check queue** button clears the cooldown and runs the same scan immediately.
 4. For each thin article:
    - Opens the URL in a **hidden background tab** (not active — doesn't steal focus)
    - Waits for the page to load + 2 seconds for JS hydration
@@ -128,7 +128,7 @@ If you've recently visited the site in your browser, the `cf_clearance` cookie w
 It works with any site where your browser can load the full article (i.e., you have an active subscription and are logged in). The extension uses your browser's existing cookies and sessions.
 
 **What about rate limits?**
-The extension checks 20 documents every 2 minutes. Readwise's list API allows 20 requests/minute and save API allows 50 requests/minute. The extension handles rate limiting gracefully (backs off on 429 responses).
+The extension makes three list requests every 2 minutes. Readwise's list API allows 20 requests/minute and save API allows 50 requests/minute. On a 429 response, enrichment resumes on the next poll.
 
 **Can I turn off background enrichment?**
 Yes — toggle "Auto-enrich saved articles" in the popup. The manual "Save Full Page" button always works regardless.
