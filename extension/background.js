@@ -87,8 +87,17 @@ const QUEUE_LIMIT = 20;
 /** How long to wait for a page to load before extracting (ms) */
 const PAGE_LOAD_TIMEOUT = 15000;
 
+/** Time between captures while a loaded tab renders its article. */
+const TAB_CAPTURE_INTERVAL = 2500;
+const TAB_CAPTURE_ATTEMPTS = 4;
+
+const ECONOMIST_ORIGIN = "https://www.economist.com/";
+
 /** Cooldown: don't re-process the same URL within this window (ms) */
 const PROCESS_COOLDOWN = 24 * 60 * 60 * 1000; // 24 hours
+
+/** Give temporary publisher and sign-in failures a chance to clear sooner. */
+const CAPTURE_FAILURE_COOLDOWN = 15 * 60 * 1000;
 
 /**
  * Minimum HTML size (bytes) to consider an extraction successful.
@@ -124,22 +133,25 @@ let recheckPending = false;
 // ============================================================================
 
 /**
- * Get the set of recently processed URLs from storage.
- * @returns {Promise<Record<string, number>>} Map of URL → timestamp
+ * Get saved retry times. Older installs stored the last attempt as a number.
  */
 async function getProcessedUrls() {
   const { processedUrls } = await browser.storage.local.get("processedUrls");
   return processedUrls || {};
 }
 
-async function markProcessed(url) {
-  const urls = await getProcessedUrls();
-  urls[url] = Date.now();
+function isUnderCooldown(entry, now) {
+  const until = typeof entry === "number" ? entry + PROCESS_COOLDOWN : entry?.until;
+  return until > now;
+}
 
-  // Prune entries older than cooldown
-  const cutoff = Date.now() - PROCESS_COOLDOWN;
-  for (const [key, ts] of Object.entries(urls)) {
-    if (ts < cutoff) delete urls[key];
+async function markProcessed(url, cooldown = PROCESS_COOLDOWN) {
+  const urls = await getProcessedUrls();
+  const now = Date.now();
+  urls[url] = { until: now + cooldown };
+
+  for (const [key, entry] of Object.entries(urls)) {
+    if (!isUnderCooldown(entry, now)) delete urls[key];
   }
 
   await browser.storage.local.set({ processedUrls: urls });
@@ -147,14 +159,13 @@ async function markProcessed(url) {
 
 async function isRecentlyProcessed(url) {
   const urls = await getProcessedUrls();
-  const ts = urls[url];
-  if (!ts) return false;
-  return Date.now() - ts < PROCESS_COOLDOWN;
+  return isUnderCooldown(urls[url], Date.now());
 }
 
-async function getEnrichCount() {
+async function getCooldownCount() {
   const urls = await getProcessedUrls();
-  return Object.keys(urls).length;
+  const now = Date.now();
+  return Object.values(urls).filter((entry) => isUnderCooldown(entry, now)).length;
 }
 
 // ============================================================================
@@ -237,8 +248,8 @@ async function pollAndEnrich({ recheck = false } = {}) {
 
       try {
         const result = await enrichDocument(token, doc);
-        // Mark the original source URL as processed
-        await markProcessed(doc.source_url);
+        const cooldown = result.captureFailed ? CAPTURE_FAILURE_COOLDOWN : PROCESS_COOLDOWN;
+        await markProcessed(doc.source_url, cooldown);
         // Also mark the canonical URL if the fetch followed redirects
         // (e.g. UTM params stripped, email click trackers resolved).
         // Without this, the replacement doc's new URL won't be protected
@@ -263,7 +274,7 @@ async function pollAndEnrich({ recheck = false } = {}) {
     }
 
     console.log(
-      `[readwise-full-content] Poll complete: ${enriched} enriched, ${skipped} already processed`,
+      `[readwise-full-content] Poll complete: ${enriched} enriched, ${skipped} on cooldown`,
     );
   } catch (err) {
     if (err.message?.startsWith("RATE_LIMITED")) {
@@ -333,10 +344,11 @@ function findPaywallMarker(html) {
  * Enrich a single document by loading it in a background tab,
  * extracting the full page HTML, and pushing it to Readwise.
  *
- * @returns {{ enriched: boolean, canonicalUrl?: string }}
+ * @returns {{ enriched: boolean, canonicalUrl?: string, captureFailed?: boolean }}
  *   enriched: true if the document was replaced with full content
  *   canonicalUrl: the URL used for the replacement (after redirects),
  *     so the caller can mark it as processed to prevent re-enrichment
+ *   captureFailed: true if the publisher page could not be captured
  */
 async function enrichDocument(token, doc) {
   const result = await extractPageHtml(doc.source_url);
@@ -345,7 +357,7 @@ async function enrichDocument(token, doc) {
     console.warn(
       `[readwise-full-content] No HTML extracted from ${doc.source_url}`,
     );
-    return { enriched: false };
+    return { enriched: false, captureFailed: true };
   }
 
   const { html, finalUrl } = result;
@@ -355,23 +367,29 @@ async function enrichDocument(token, doc) {
     ? stripTracking(finalUrl)
     : doc.source_url;
 
-  // Reader otherwise uses the placeholder's synthetic title and author as overrides.
-  const metadata = hasReaderPlaceholderTitle(doc.title)
-    ? {}
-    : { title: doc.title, author: doc.author };
+  // Let Reader parse a placeholder's title and author from the captured HTML.
+  const placeholderTitle = hasReaderPlaceholderTitle(doc.title);
+  const metadata = {
+    title: placeholderTitle ? undefined : doc.title,
+    author: placeholderTitle ? undefined : doc.author,
+    summary: doc.summary,
+    published_date: doc.published_date,
+    image_url: doc.image_url,
+    notes: doc.notes,
+  };
+  // Reader can return empty optional fields that its save endpoint rejects.
+  const providedMetadata = Object.fromEntries(
+    Object.entries(metadata).filter(([, value]) => typeof value === "string" && value.trim()),
+  );
   const payload = {
     url: canonicalUrl,
     html,
     should_clean_html: true,
-    ...metadata,
-    summary: doc.summary,
-    published_date: doc.published_date,
-    image_url: doc.image_url,
+    ...providedMetadata,
     location: doc.location,
     category: "article",
     saved_using: "readwise-full-content",
     tags: Object.values(doc.tags || {}).map((tag) => tag.name).filter(Boolean),
-    ...(doc.notes ? { notes: doc.notes } : {}),
   };
   const replacement = await replaceDocument(token, doc.id, payload, doc.source_url);
 
@@ -401,7 +419,8 @@ async function enrichDocument(token, doc) {
 async function extractPageHtml(url) {
   // First try: invisible fetch with cookies
   const fetchResult = await extractViaFetch(url);
-  const fetchRejection = getArticleHtmlRejection(fetchResult?.html);
+  const economistRedirect = new URL(url).hostname === "click.e.economist.com";
+  const fetchRejection = getArticleHtmlRejection(fetchResult?.html, economistRedirect);
   if (!fetchRejection) {
     console.log(
       `[readwise-full-content] Fetched via invisible request: ${url}`,
@@ -429,13 +448,12 @@ async function extractPageHtml(url) {
   console.log(
     `[readwise-full-content] Fetch rejected (${fetchRejection}); trying a tab`,
   );
-  const tabResult = await extractViaTab(url);
-  const tabRejection = getArticleHtmlRejection(tabResult?.html);
-  if (tabRejection) {
-    console.warn(`[readwise-full-content] Rendered tab rejected: ${tabRejection}`);
-    return null;
-  }
-  return tabResult;
+  // The newsletter click has already resolved. Use the article URL even if
+  // the publisher declined the extension's background fetch.
+  const tabUrl = economistRedirect && fetchResult?.finalUrl?.startsWith(ECONOMIST_ORIGIN)
+    ? stripTracking(fetchResult.finalUrl)
+    : url;
+  return extractViaTab(tabUrl, economistRedirect);
 }
 
 /**
@@ -458,7 +476,7 @@ async function extractViaFetch(url) {
 
     if (!res.ok) {
       console.warn(`[readwise-full-content] Publisher fetch returned HTTP ${res.status}`);
-      return null;
+      return { html: null, finalUrl: res.url };
     }
 
     const html = await res.text();
@@ -476,21 +494,24 @@ async function extractViaFetch(url) {
 /**
  * Return why the page could not be captured, or null when it looks usable.
  */
-function getArticleHtmlRejection(html) {
+function getArticleHtmlRejection(html, requireArticle = false) {
   if (!html) return "no HTML returned";
 
-  // Cloudflare challenge markers
+  // Challenge titles identify the blocking page. An included script alone
+  // can also appear on an otherwise usable publisher page.
   if (
     html.includes("cf-challenge-running") ||
-    html.includes("challenge-platform") ||
-    html.includes("Just a moment...") ||
-    html.includes("Checking your browser")
+    /<title\b[^>]*>\s*(?:just a moment|checking your browser)/i.test(html)
   ) {
     return "browser challenge";
   }
 
-  if (html.length < MIN_HTML_SIZE) return `short HTML (${html.length} characters)`;
-  if (!findPaywallMarker(html)) return null;
+  const challengeHint = /challenge-platform|please enable (?:js|javascript) and disable (?:any|your) ad blocker/i
+    .test(html);
+  if (!requireArticle && !challengeHint) {
+    if (html.length < MIN_HTML_SIZE) return `short HTML (${html.length} characters)`;
+    if (!findPaywallMarker(html)) return null;
+  }
 
   // A template stays inert while we inspect it. Ignore markers in scripts,
   // hidden elements and site navigation, and require substantial article text.
@@ -505,34 +526,57 @@ function getArticleHtmlRejection(html) {
 
   const article =
     content.querySelector("[itemprop~='articleBody']") ||
-    content.querySelector("article, main");
-  if (!article) return "no article container";
+    content.querySelector("article") ||
+    content.querySelector("main");
+  if (!article) return challengeHint ? "browser challenge" : "no article container";
 
   const body = Array.from(article.querySelectorAll("p"), (p) => p.textContent)
     .join(" ")
     .trim();
-  return body.split(/\s+/).length >= LOW_WORD_COUNT ? null : "too little article text";
+  if (body.split(/\s+/).length >= LOW_WORD_COUNT) return null;
+  return challengeHint ? "browser challenge" : "too little article text";
 }
 
 /**
- * Fallback: load URL in a real background tab for JS-heavy sites.
- * The tab is visible briefly in the tab bar.
+ * Capture the rendered article in Firefox, reusing an open Economist tab when possible.
  */
-async function extractViaTab(url) {
+async function extractViaTab(url, requireArticle) {
   let tab;
+  let createdTab = false;
   try {
-    tab = await browser.tabs.create({ url, active: false });
+    const economistArticle = url.startsWith(ECONOMIST_ORIGIN) ? stripTracking(url) : null;
+    if (economistArticle) {
+      const tabs = await browser.tabs.query({ url: `${ECONOMIST_ORIGIN}*` });
+      tab = tabs.find((candidate) => stripTracking(candidate.url) === economistArticle);
+    }
+    if (!tab) {
+      tab = await browser.tabs.create({ url, active: false });
+      createdTab = true;
+    }
 
     await waitForTabLoad(tab.id);
 
-    // Give JS-rendered content a moment to hydrate
-    await new Promise((r) => setTimeout(r, 3000));
+    let rejection;
+    for (let attempt = 0; attempt < TAB_CAPTURE_ATTEMPTS; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, TAB_CAPTURE_INTERVAL));
 
-    // Capture the URL and HTML together so both refer to the same page.
-    const [result] = await browser.tabs.executeScript(tab.id, {
-      code: `({ html: document.documentElement.outerHTML, finalUrl: location.href })`,
-    });
-    return result?.html ? result : null;
+      // Capture the URL and HTML together so both refer to the same page.
+      try {
+        const [result] = await browser.tabs.executeScript(tab.id, {
+          code: `({ html: document.documentElement.outerHTML, finalUrl: location.href })`,
+        });
+        rejection = result && economistArticle && stripTracking(result.finalUrl) !== economistArticle
+          ? "tab navigated away from the article"
+          : getArticleHtmlRejection(result?.html, requireArticle);
+        if (!rejection) return result;
+      } catch (err) {
+        // A client-side redirect can invalidate a capture mid-navigation.
+        rejection = err.message;
+        if (!await browser.tabs.get(tab.id).catch(() => null)) break;
+      }
+    }
+    console.warn(`[readwise-full-content] Rendered tab rejected after waiting: ${rejection}`);
+    return null;
   } catch (err) {
     console.error(
       `[readwise-full-content] Tab extraction error for ${url}:`,
@@ -540,7 +584,7 @@ async function extractViaTab(url) {
     );
     return null;
   } finally {
-    if (tab?.id) {
+    if (createdTab && tab?.id) {
       try {
         await browser.tabs.remove(tab.id);
       } catch {
@@ -579,7 +623,11 @@ function waitForTabLoad(tabId) {
           resolve();
         }
       })
-      .catch(reject);
+      .catch((err) => {
+        clearTimeout(timeout);
+        browser.tabs.onUpdated.removeListener(listener);
+        reject(err);
+      });
   });
 }
 
@@ -671,11 +719,11 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         "pollingEnabled",
       );
       const alarm = await browser.alarms.get("readwise-poll");
-      const enrichCount = await getEnrichCount();
+      const cooldownCount = await getCooldownCount();
       sendResponse({
         hasToken: !!token,
         pollerActive: pollingEnabled !== false && !!alarm,
-        processedCount: enrichCount,
+        processedCount: cooldownCount,
       });
     })();
     return true;
