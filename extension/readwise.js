@@ -6,6 +6,25 @@
 
 const READWISE_BASE = "https://readwise.io/api";
 
+/** Use the same article URL for manual saves and resolved redirects. */
+function stripTracking(url) {
+  try {
+    const parsed = new URL(url);
+    const trackingParams = [
+      "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+      "utm_id", "fbclid", "gclid", "mc_cid", "mc_eid", "ref",
+    ];
+    for (const param of trackingParams) parsed.searchParams.delete(param);
+    if (parsed.hostname === "economist.com" || parsed.hostname.endsWith(".economist.com")) {
+      parsed.searchParams.delete("etear");
+    }
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
 /**
  * Get the stored Readwise token.
  */

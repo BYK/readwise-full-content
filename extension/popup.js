@@ -165,40 +165,6 @@ async function savePage() {
   }
 }
 
-/**
- * Clean tracking parameters from URLs.
- */
-function stripTracking(url) {
-  try {
-    const parsed = new URL(url);
-    // Remove common tracking params
-    const trackingParams = [
-      "utm_source",
-      "utm_medium",
-      "utm_campaign",
-      "utm_term",
-      "utm_content",
-      "utm_id",
-      "fbclid",
-      "gclid",
-      "mc_cid",
-      "mc_eid",
-      "ref",
-    ];
-    for (const param of trackingParams) {
-      parsed.searchParams.delete(param);
-    }
-    // If no params left, clear the search string entirely
-    if ([...parsed.searchParams].length === 0) {
-      parsed.search = "";
-    }
-    parsed.hash = "";
-    return parsed.toString();
-  } catch {
-    return url;
-  }
-}
-
 // ============================================================================
 // Token management
 // ============================================================================

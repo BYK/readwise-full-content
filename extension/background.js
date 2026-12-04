@@ -306,7 +306,7 @@ function shouldEnrich(doc) {
   }
 
   // For medium word count, check the HTML content for paywall markers
-  if (html && hasPaywallMarkers(html)) {
+  if (html && findPaywallMarker(html)) {
     return "paywall-detected";
   }
 
@@ -322,11 +322,11 @@ function hasReaderPlaceholderTitle(title) {
 }
 
 /**
- * Check if HTML content contains paywall / registration markers.
+ * Find the first paywall or registration marker in the HTML.
  */
-function hasPaywallMarkers(html) {
+function findPaywallMarker(html) {
   const lower = html.toLowerCase();
-  return PAYWALL_MARKERS.some((marker) => lower.includes(marker.toLowerCase()));
+  return PAYWALL_MARKERS.find((marker) => lower.includes(marker));
 }
 
 /**
@@ -350,9 +350,10 @@ async function enrichDocument(token, doc) {
 
   const { html, finalUrl } = result;
 
-  // Use the final URL (after redirects) as the canonical URL.
-  // This handles tracking redirects like click.e.economist.com → economist.com
-  const canonicalUrl = finalUrl || doc.source_url;
+  // Match the URL a manual save would use after a publisher redirect.
+  const canonicalUrl = finalUrl && finalUrl !== doc.source_url
+    ? stripTracking(finalUrl)
+    : doc.source_url;
 
   // Reader otherwise uses the placeholder's synthetic title and author as overrides.
   const metadata = hasReaderPlaceholderTitle(doc.title)
@@ -374,7 +375,10 @@ async function enrichDocument(token, doc) {
   };
   const replacement = await replaceDocument(token, doc.id, payload, doc.source_url);
 
-  if (replacement.alreadyExisted) return { enriched: false, canonicalUrl };
+  if (replacement.alreadyExisted) {
+    console.info(`[readwise-full-content] Reader already has this article: ${replacement.url}`);
+    return { enriched: false, canonicalUrl };
+  }
 
   console.log(
     `[readwise-full-content] ✓ Enriched: "${doc.title}"` +
@@ -397,7 +401,8 @@ async function enrichDocument(token, doc) {
 async function extractPageHtml(url) {
   // First try: invisible fetch with cookies
   const fetchResult = await extractViaFetch(url);
-  if (isUsableArticleHtml(fetchResult?.html)) {
+  const fetchRejection = getArticleHtmlRejection(fetchResult?.html);
+  if (!fetchRejection) {
     console.log(
       `[readwise-full-content] Fetched via invisible request: ${url}`,
     );
@@ -411,7 +416,7 @@ async function extractPageHtml(url) {
     const { tabExtractionEnabled } = await browser.storage.local.get("tabExtractionEnabled");
     if (!tabExtractionEnabled) {
       console.log(
-        `[readwise-full-content] Fetch insufficient, skipping tab fallback (Android): ${url}`,
+        `[readwise-full-content] Fetch rejected (${fetchRejection}); tab fallback is disabled on Android`,
       );
       return null;
     }
@@ -422,10 +427,15 @@ async function extractPageHtml(url) {
 
   // Fallback: open a real browser tab (handles JS challenges)
   console.log(
-    `[readwise-full-content] Fetch insufficient, falling back to tab: ${url}`,
+    `[readwise-full-content] Fetch rejected (${fetchRejection}); trying a tab`,
   );
   const tabResult = await extractViaTab(url);
-  return isUsableArticleHtml(tabResult?.html) ? tabResult : null;
+  const tabRejection = getArticleHtmlRejection(tabResult?.html);
+  if (tabRejection) {
+    console.warn(`[readwise-full-content] Rendered tab rejected: ${tabRejection}`);
+    return null;
+  }
+  return tabResult;
 }
 
 /**
@@ -446,7 +456,10 @@ async function extractViaFetch(url) {
       },
     });
 
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.warn(`[readwise-full-content] Publisher fetch returned HTTP ${res.status}`);
+      return null;
+    }
 
     const html = await res.text();
     const finalUrl = res.url; // URL after redirects
@@ -461,10 +474,10 @@ async function extractViaFetch(url) {
 }
 
 /**
- * Check if HTML looks like real page content (not a challenge page).
+ * Return why the page could not be captured, or null when it looks usable.
  */
-function isUsableHtml(html) {
-  if (!html || html.length < MIN_HTML_SIZE) return false;
+function getArticleHtmlRejection(html) {
+  if (!html) return "no HTML returned";
 
   // Cloudflare challenge markers
   if (
@@ -473,16 +486,11 @@ function isUsableHtml(html) {
     html.includes("Just a moment...") ||
     html.includes("Checking your browser")
   ) {
-    return false;
+    return "browser challenge";
   }
 
-  return true;
-}
-
-/** Check apparent paywall markers against the article and rendered page. */
-function isUsableArticleHtml(html) {
-  if (!isUsableHtml(html)) return false;
-  if (!hasPaywallMarkers(html)) return true;
+  if (html.length < MIN_HTML_SIZE) return `short HTML (${html.length} characters)`;
+  if (!findPaywallMarker(html)) return null;
 
   // A template stays inert while we inspect it. Ignore markers in scripts,
   // hidden elements and site navigation, and require substantial article text.
@@ -492,17 +500,18 @@ function isUsableArticleHtml(html) {
   content.querySelectorAll(
     "script, style, template, noscript, nav, header, footer, [hidden], [aria-hidden='true']",
   ).forEach((element) => element.remove());
-  if (hasPaywallMarkers(page.innerHTML)) return false;
+  const marker = findPaywallMarker(page.innerHTML);
+  if (marker) return `paywall marker ${JSON.stringify(marker)}`;
 
   const article =
     content.querySelector("[itemprop~='articleBody']") ||
     content.querySelector("article, main");
-  if (!article) return false;
+  if (!article) return "no article container";
 
   const body = Array.from(article.querySelectorAll("p"), (p) => p.textContent)
     .join(" ")
     .trim();
-  return body.split(/\s+/).length >= LOW_WORD_COUNT;
+  return body.split(/\s+/).length >= LOW_WORD_COUNT ? null : "too little article text";
 }
 
 /**
@@ -519,16 +528,11 @@ async function extractViaTab(url) {
     // Give JS-rendered content a moment to hydrate
     await new Promise((r) => setTimeout(r, 3000));
 
-    // Get the final URL (after redirects) and extract HTML
-    const updatedTab = await browser.tabs.get(tab.id);
-    const finalUrl = updatedTab.url;
-
-    const results = await browser.tabs.executeScript(tab.id, {
-      code: `document.documentElement.outerHTML`,
+    // Capture the URL and HTML together so both refer to the same page.
+    const [result] = await browser.tabs.executeScript(tab.id, {
+      code: `({ html: document.documentElement.outerHTML, finalUrl: location.href })`,
     });
-
-    const html = results?.[0] || null;
-    return html ? { html, finalUrl } : null;
+    return result?.html ? result : null;
   } catch (err) {
     console.error(
       `[readwise-full-content] Tab extraction error for ${url}:`,
