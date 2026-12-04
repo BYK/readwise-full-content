@@ -68,7 +68,7 @@ Every 2 minutes, the extension:
 
 1. Calls `GET /api/v3/list/` for the first 20 items in each saved queue, regardless of age
 2. Checks article and RSS entries for thin content, paywall markers, or Reader placeholders
-3. Skips URLs it processed in the last 24 hours. The **Re-check queue** button clears the cooldown and runs the same scan immediately.
+3. Waits 24 hours before retrying a processed URL and 15 minutes after a failed page capture. The **Re-check queue** button clears these cooldowns and runs the scan again.
 4. For each thin article:
    - Opens the URL in a **hidden background tab** (not active — doesn't steal focus)
    - Waits for the page to load + 2 seconds for JS hydration

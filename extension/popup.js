@@ -110,7 +110,7 @@ function updatePollerStatus(status) {
     return;
   }
   if (status.pollerActive) {
-    els.pollerStatus.textContent = `Active — ${status.processedCount} articles enriched this session.`;
+    els.pollerStatus.textContent = `Active — ${status.processedCount} URLs on cooldown.`;
   } else {
     els.pollerStatus.textContent = "Paused.";
   }
