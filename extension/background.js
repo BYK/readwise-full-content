@@ -78,24 +78,17 @@ const PAYWALL_MARKERS = [
   'id="regwall',
 ];
 
-/**
- * Max pages to fetch from the Readwise API per poll.
- * Each page holds up to 100 documents, so 5 pages = 500 docs max.
- * This is a safety cap to prevent runaway loops.
- */
-const MAX_LIST_PAGES = 5;
+/** Reader locations for articles the user has saved to read. */
+const QUEUE_LOCATIONS = ["new", "later", "shortlist"];
+
+/** Check the head of each queue so a busy Inbox can't crowd out Later. */
+const QUEUE_LIMIT = 20;
 
 /** How long to wait for a page to load before extracting (ms) */
 const PAGE_LOAD_TIMEOUT = 15000;
 
 /** Cooldown: don't re-process the same URL within this window (ms) */
 const PROCESS_COOLDOWN = 24 * 60 * 60 * 1000; // 24 hours
-
-/** How far back to look for documents to enrich (ms) */
-const LOOKBACK_WINDOW = 24 * 60 * 60 * 1000; // 24 hours
-
-/** Manual re-check also retries explicit Reader placeholders from the past week. */
-const RECHECK_LOOKBACK_WINDOW = 7 * LOOKBACK_WINDOW;
 
 /**
  * Minimum HTML size (bytes) to consider an extraction successful.
@@ -169,7 +162,7 @@ async function getEnrichCount() {
 // ============================================================================
 
 /**
- * Check recent Readwise documents and enrich any that look thin.
+ * Check the head of each Reader queue and enrich any documents that look thin.
  */
 async function pollAndEnrich({ recheck = false } = {}) {
   // Prevent concurrent poll runs — alarm fires, "Re-check" button,
@@ -189,23 +182,13 @@ async function pollAndEnrich({ recheck = false } = {}) {
 
     if (recheck) await browser.storage.local.remove("processedUrls");
 
-    console.log("[readwise-full-content] Polling for thin documents...");
-
-    // Fetch documents updated recently, including HTML content
-    // so we can check for paywall markers
-    const now = Date.now();
-    const recentCutoff = now - LOOKBACK_WINDOW;
-    const lookbackDate = new Date(
-      now - (recheck ? RECHECK_LOOKBACK_WINDOW : LOOKBACK_WINDOW),
-    ).toISOString();
-    const docs = await listDocuments(token, {
-      updatedAfter: lookbackDate,
-      maxPages: MAX_LIST_PAGES,
-      withHtmlContent: true,
-    });
+    const queues = await Promise.all(QUEUE_LOCATIONS.map((location) =>
+      listDocuments(token, { location, limit: QUEUE_LIMIT, withHtmlContent: true }),
+    ));
+    const docs = queues.flat();
 
     console.log(
-      `[readwise-full-content] Found ${docs.length} recent documents`,
+      `[readwise-full-content] Checking ${docs.length} queued documents`,
     );
 
     let enriched = 0;
@@ -225,8 +208,7 @@ async function pollAndEnrich({ recheck = false } = {}) {
 
       // Only enrich documents the user has saved (inbox, later, shortlist).
       // Skip feed items (not yet triaged) and archived documents.
-      const enrichLocations = ["new", "later", "shortlist"];
-      if (!enrichLocations.includes(doc.location)) continue;
+      if (!QUEUE_LOCATIONS.includes(doc.location)) continue;
 
       // Skip non-web content (PDFs, tweets, etc.)
       const validCategories = ["article", "rss"];
@@ -248,12 +230,6 @@ async function pollAndEnrich({ recheck = false } = {}) {
       // Determine if this document needs enrichment
       const needsEnrichment = shouldEnrich(doc);
       if (!needsEnrichment) continue;
-      if (
-        Date.parse(doc.updated_at) < recentCutoff &&
-        needsEnrichment !== "reader-placeholder"
-      ) {
-        continue;
-      }
 
       console.log(
         `[readwise-full-content] Enriching: "${doc.title}" (${doc.word_count} words, reason: ${needsEnrichment}) — ${doc.source_url}`,

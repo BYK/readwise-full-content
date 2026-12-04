@@ -242,7 +242,7 @@ els.retryAllBtn.addEventListener("click", async () => {
     const status = await browser.runtime.sendMessage({ type: "GET_STATUS" });
     updatePollerStatus(status);
     els.retryAllBtn.disabled = false;
-    els.retryAllBtn.textContent = "Re-check all recent articles";
+    els.retryAllBtn.textContent = "Re-check queue";
   }, 3000);
 });
 
